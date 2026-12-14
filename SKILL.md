@@ -77,6 +77,8 @@ If asked only for feedback in chat, leave the document untouched.
 First run `scripts/docs_manager.rb read-ranges abc123`. It returns first-tab body paragraphs with
 pending suggestions inline. Use the returned `revision_id` when available to prevent stale edits.
 Indices count UTF-16 code units (an emoji can occupy two); `end_index` is exclusive.
+For paragraphs with inline objects, use `text_ranges` for exact text positions. The paragraph
+`text` contains U+FFFC markers for non-text positions. Don't strip them or suggest text edits across them.
 Exclude the paragraph's trailing newline when changing just its text.
 
 For example, if a paragraph starts at 10 with “fast”, choose the appropriate command below.
@@ -103,7 +105,8 @@ scripts/docs_manager.rb read <document_id>
 ```bash
 scripts/docs_manager.rb read-with-images <document_id>
 ```
-This downloads all inline images from the document and saves them to `~/.google-docs-skill/doc_images/`. Returns image paths and positions in the document for correlation with text.
+This downloads embedded inline images from Google-hosted content URLs to `~/.google-docs-skill/doc_images/`.
+It never fetches original source URLs. Check `images` for paths, positions, and individual download errors.
 
 **Get document structure (headings)**:
 ```bash
@@ -459,11 +462,12 @@ echo '{
 ```
 
 ### User Says: "Make the first 50 characters of document abc123 bold"
+For 50 plain ASCII characters starting at index 1:
 ```bash
 echo '{
   "document_id": "abc123",
   "start_index": 1,
-  "end_index": 50,
+  "end_index": 51,
   "bold": true
 }' | scripts/docs_manager.rb format
 ```
@@ -477,16 +481,15 @@ echo '{"document_id":"abc123","start_index":1,"end_index":50,"highlight":"yellow
 ## Understanding Document Index Positions
 
 **Index System**:
-- Documents use zero-based indexing with offset
-- Index 1 = start of document (after title)
-- Each character (including spaces and newlines) has an index
-- Use `read` to see current content and plan insertions
+- Index 1 = start of the document body. End indices are exclusive.
+- Count UTF-16 code units, including spaces, newlines, and inline object markers.
+- Never calculate positions from `read` output; it flattens document structure.
 - Use `read-ranges` to get exact paragraph start/end indices for annotations
 - Use `structure` to find heading positions
 
 **Finding Positions**:
-1. Read document to see content
-2. Count characters to desired position
+1. Use `read-ranges` to locate the paragraph and any `text_ranges`.
+2. Add the UTF-16 length of the preceding text to the applicable range's `start_index`.
 3. Or use heading structure for section starts
 4. Remember: index 1 = very beginning
 
@@ -495,9 +498,9 @@ echo '{"document_id":"abc123","start_index":1,"end_index":50,"highlight":"yellow
 "Hello World\n\nSecond paragraph"
 
 Index 1: "H" (start)
-Index 11: "\n" (first newline)
-Index 13: "S" (start of "Second")
-Index 29: end of document
+Index 12: "\n" (first newline)
+Index 14: "S" (start of "Second")
+Index 30: exclusive end of the shown text
 ```
 
 ## Google Drive Operations

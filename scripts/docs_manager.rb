@@ -12,6 +12,8 @@ require 'googleauth'
 require 'googleauth/stores/file_token_store'
 require 'fileutils'
 require 'json'
+require 'net/http'
+require 'uri'
 require 'webrick'
 require 'socket'
 require 'ansi/code'
@@ -241,30 +243,12 @@ class DocsManager
       content: content,
       revision_id: document.revision_id
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'read',
-      message: "Google Docs API error: #{e.message}",
-      details: e.body
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'READ_FAILED',
-      operation: 'read',
-      message: "Failed to read document: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'read', 'read document', include_details: true)
   end
 
   # Read document content AND download all inline images to persistent files for vision analysis
   def read_with_images(document_id:)
-    require 'net/http'
-    require 'uri'
-
     document = @docs_service.get_document(document_id)
     content = extract_text_content(document.body.content)
 
@@ -274,28 +258,13 @@ class DocsManager
         props = inline_obj&.inline_object_properties&.embedded_object
         next unless props
 
-        content_uri = props.image_properties&.content_uri || props.image_properties&.source_uri
-        next unless content_uri
+        next unless props.image_properties
 
-        credentials = @docs_service.authorization
-        credentials.refresh! if credentials.expired?
-        access_token = credentials.access_token
-
-        uri = URI.parse(content_uri)
-        http = Net::HTTP.new(uri.host, uri.port)
-        http.use_ssl = true
-        request = Net::HTTP::Get.new(uri.request_uri)
-        request['Authorization'] = "Bearer #{access_token}"
-        response = http.request(request)
-
-        next unless response.is_a?(Net::HTTPSuccess)
-
-        ext = case response['content-type']
-              when /png/ then '.png'
-              when /gif/ then '.gif'
-              when /webp/ then '.webp'
-              else '.jpg'
-              end
+        response = fetch_embedded_image(props.image_properties.content_uri)
+        ext = { 'image/png' => '.png', 'image/jpeg' => '.jpg', 'image/gif' => '.gif',
+                'image/webp' => '.webp' }.fetch(response.content_type) do
+          raise 'Unsupported embedded image content type'
+        end
 
         img_dir = File.join(CONFIG_DIR, 'doc_images')
         FileUtils.mkdir_p(img_dir)
@@ -335,23 +304,8 @@ class DocsManager
       revision_id: document.revision_id,
       images: image_files
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'read_with_images',
-      message: "Google Docs API error: #{e.message}",
-      details: e.body
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'READ_FAILED',
-      operation: 'read_with_images',
-      message: "Failed to read document: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'read_with_images', 'read document', code: 'READ_FAILED', include_details: true)
   end
 
   # Get document structure (headings, sections)
@@ -385,22 +339,8 @@ class DocsManager
       title: document.title,
       structure: structure
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'structure',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'STRUCTURE_FAILED',
-      operation: 'structure',
-      message: "Failed to get document structure: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'structure', 'get document structure')
   end
 
   # Read ordinary body paragraph ranges for annotation.
@@ -410,14 +350,8 @@ class DocsManager
     paragraphs = document.body.content.filter_map do |element|
       next unless element.paragraph
 
-      text = extract_paragraph_text(element.paragraph)
-      next if text.strip.empty?
-
-      paragraph_data = {
-        start_index: element.start_index,
-        end_index: element.end_index,
-        text: text
-      }
+      paragraph_data = paragraph_range(element)
+      next unless paragraph_data
 
       style = element.paragraph.paragraph_style&.named_style_type
       paragraph_data[:named_style_type] = style if style
@@ -433,22 +367,8 @@ class DocsManager
       paragraphs: paragraphs,
       tables_included: false
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'read-ranges',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'READ_RANGES_FAILED',
-      operation: 'read-ranges',
-      message: "Failed to read paragraph ranges: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'read-ranges', 'read paragraph ranges')
   end
 
   # Insert text at specific index
@@ -473,24 +393,10 @@ class DocsManager
       document_id: document_id,
       inserted_at: index,
       text_length: text.length,
-      revision_id: result.document_id
+      revision_id: result.write_control&.required_revision_id
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'insert',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'INSERT_FAILED',
-      operation: 'insert',
-      message: "Failed to insert text: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'insert', 'insert text')
   end
 
   # Append text to end of document
@@ -518,24 +424,10 @@ class DocsManager
       document_id: document_id,
       appended_at: end_index,
       text_length: text.length,
-      revision_id: result.document_id
+      revision_id: result.write_control&.required_revision_id
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'append',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'APPEND_FAILED',
-      operation: 'append',
-      message: "Failed to append text: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'append', 'append text')
   end
 
   # Replace text (find and replace)
@@ -567,22 +459,8 @@ class DocsManager
       replace: replace,
       occurrences: replacements
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'replace',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'REPLACE_FAILED',
-      operation: 'replace',
-      message: "Failed to replace text: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'replace', 'replace text')
   end
 
   # Format text (bold, italic, underline, highlight, color)
@@ -648,22 +526,8 @@ class DocsManager
       range: { start: start_index, end: end_index },
       formatting: text_style
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'format',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'FORMAT_FAILED',
-      operation: 'format',
-      message: "Failed to format text: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'format', 'format text')
   end
 
   # Insert page break
@@ -687,22 +551,8 @@ class DocsManager
       document_id: document_id,
       inserted_at: index
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'page_break',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'PAGE_BREAK_FAILED',
-      operation: 'page_break',
-      message: "Failed to insert page break: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'page_break', 'insert page break')
   end
 
   # Insert inline image from URL
@@ -743,24 +593,10 @@ class DocsManager
       document_id: document_id,
       inserted_at: index,
       image_url: image_url,
-      revision_id: result.document_id
+      revision_id: result.write_control&.required_revision_id
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'insert_image',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'INSERT_IMAGE_FAILED',
-      operation: 'insert_image',
-      message: "Failed to insert image: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'insert_image', 'insert image')
   end
 
   # Create new document
@@ -769,6 +605,7 @@ class DocsManager
     result = @docs_service.create_document(document)
 
     # Add initial content if provided
+    revision_id = result.revision_id
     if content
       requests = [
         {
@@ -778,10 +615,11 @@ class DocsManager
           }
         }
       ]
-      @docs_service.batch_update_document(
+      update = @docs_service.batch_update_document(
         result.document_id,
         Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: requests)
       )
+      revision_id = update.write_control&.required_revision_id
     end
 
     output_json({
@@ -789,24 +627,10 @@ class DocsManager
       operation: 'create',
       document_id: result.document_id,
       title: result.title,
-      revision_id: result.revision_id
+      revision_id: revision_id
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'create',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'CREATE_FAILED',
-      operation: 'create',
-      message: "Failed to create document: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'create', 'create document')
   end
 
   # Delete content from document (clear range)
@@ -833,22 +657,8 @@ class DocsManager
       document_id: document_id,
       deleted_range: { start: start_index, end: end_index }
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'delete',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'DELETE_FAILED',
-      operation: 'delete',
-      message: "Failed to delete content: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'delete', 'delete content')
   end
 
   # Insert a table into a document
@@ -936,22 +746,8 @@ class DocsManager
       columns: cols,
       inserted_at: index
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'insert_table',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'INSERT_TABLE_FAILED',
-      operation: 'insert_table',
-      message: "Failed to insert table: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'insert_table', 'insert table')
   end
 
   # Internal table insertion (no JSON output, for use within other methods)
@@ -967,13 +763,13 @@ class DocsManager
       }
     ]
 
-    @docs_service.batch_update_document(
+    update = @docs_service.batch_update_document(
       document_id,
       Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: insert_requests)
     )
 
     # If data provided, populate the table cells
-    return unless data && data.length > 0
+    return update if data.nil? || data.empty?
 
     # Re-read document to get table structure
     document = @docs_service.get_document(document_id)
@@ -1007,12 +803,12 @@ class DocsManager
       end
     end
 
-    unless cell_requests.empty?
-      @docs_service.batch_update_document(
-        document_id,
-        Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: cell_requests)
-      )
-    end
+    return update if cell_requests.empty?
+
+    @docs_service.batch_update_document(
+      document_id,
+      Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: cell_requests)
+    )
   end
 
   # Create document from markdown with proper formatting
@@ -1022,32 +818,18 @@ class DocsManager
     result = @docs_service.create_document(document)
     document_id = result.document_id
 
-    parsed = write_markdown(document_id, markdown, 1)
+    parsed = write_markdown(document_id, markdown, 1, revision_id: result.revision_id)
 
     output_json({
       status: 'success',
       operation: 'create_from_markdown',
       document_id: document_id,
       title: title,
-      revision_id: result.revision_id,
+      revision_id: parsed[:revision_id],
       tables_inserted: parsed[:tables].length
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'create_from_markdown',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'CREATE_FAILED',
-      operation: 'create_from_markdown',
-      message: "Failed to create document: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'create_from_markdown', 'create document', code: 'CREATE_FAILED')
   end
 
   # Insert markdown with proper formatting into existing document
@@ -1064,32 +846,78 @@ class DocsManager
       status: 'success',
       operation: 'insert_from_markdown',
       document_id: document_id,
+      revision_id: parsed[:revision_id],
       inserted_at: index,
       text_length: parsed[:text].length,
       formats_applied: parsed[:formats].length,
       tables_inserted: parsed[:tables].length
     })
-  rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'insert_from_markdown',
-      message: "Google Docs API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
   rescue StandardError => e
-    output_json({
-      status: 'error',
-      error_code: 'INSERT_MARKDOWN_FAILED',
-      operation: 'insert_from_markdown',
-      message: "Failed to insert markdown: #{e.message}"
-    })
-    exit EXIT_OPERATION_FAILED
+    operation_failed(e, 'insert_from_markdown', 'insert markdown', code: 'INSERT_MARKDOWN_FAILED')
   end
 
   private
 
-  def write_markdown(document_id, markdown, index)
+  def operation_failed(error, operation, action, code: nil, include_details: false)
+    if error.is_a?(Google::Apis::Error)
+      response = { status: 'error', error_code: 'API_ERROR', operation: operation,
+                   message: "Google Docs API error: #{error.message}" }
+      response[:details] = error.body if include_details
+      output_json(response)
+      exit EXIT_API_ERROR
+    end
+
+    code ||= "#{operation.tr('-', '_').upcase}_FAILED"
+    output_json(status: 'error', error_code: code, operation: operation,
+                message: "Failed to #{action}: #{error.message}")
+    exit EXIT_OPERATION_FAILED
+  end
+
+  # The temporary Docs content URI already authorizes the download. Never use
+  # the original source URL, send OAuth credentials, or follow redirects.
+  def fetch_embedded_image(content_uri, http: Net::HTTP)
+    raise 'No embedded image available' if content_uri.to_s.empty?
+
+    uri = URI.parse(content_uri)
+    unless uri.is_a?(URI::HTTPS) && uri.port == 443 && !uri.userinfo &&
+           uri.host&.match?(/\A(?:[a-z0-9-]+\.)*googleusercontent\.com\z/i)
+      raise 'Untrusted embedded image URL'
+    end
+
+    response = http.get_response(uri)
+    raise "Embedded image download failed (HTTP #{response.code})" unless response.is_a?(Net::HTTPSuccess)
+
+    response
+  rescue URI::InvalidURIError
+    raise 'Invalid embedded image URL'
+  end
+
+  def paragraph_range(element)
+    runs = element.paragraph.elements.select(&:text_run)
+    return if runs.all? { |run| run.text_run.content.strip.empty? }
+
+    # Keep each non-text span as one object marker per occupied UTF-16 unit.
+    text = +''
+    cursor = element.start_index
+    runs.each do |run|
+      unless docs_length(run.text_run.content) == run.end_index - run.start_index
+        raise "Text length does not match Docs range at index #{run.start_index}"
+      end
+      text << "\uFFFC" * (run.start_index - cursor)
+      text << run.text_run.content
+      cursor = run.end_index
+    end
+    text << "\uFFFC" * (element.end_index - cursor)
+    range = { start_index: element.start_index, end_index: element.end_index, text: text }
+    if runs.length != element.paragraph.elements.length
+      range[:text_ranges] = runs.map do |run|
+        { start_index: run.start_index, end_index: run.end_index, text: run.text_run.content }
+      end
+    end
+    range
+  end
+
+  def write_markdown(document_id, markdown, index, revision_id: nil)
     parsed = parse_markdown(markdown, index)
     requests = []
     unless parsed[:text].empty?
@@ -1097,7 +925,7 @@ class DocsManager
     end
     requests.concat(parsed[:formats].reverse.filter_map { |fmt| build_format_request(fmt) })
     unless requests.empty?
-      @docs_service.batch_update_document(
+      update = @docs_service.batch_update_document(
         document_id,
         Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: requests)
       )
@@ -1105,12 +933,12 @@ class DocsManager
 
     # Creating and filling tables shifts everything after them.
     parsed[:tables].reverse_each do |table|
-      insert_table_internal(
+      update = insert_table_internal(
         document_id: document_id, rows: table[:num_rows], cols: table[:num_cols],
         index: table[:insert_index], data: table[:rows]
       )
     end
-    parsed
+    parsed.merge(revision_id: update ? update.write_control&.required_revision_id : revision_id)
   end
 
   # Docs positions (including table insertion points) count UTF-16 code units.

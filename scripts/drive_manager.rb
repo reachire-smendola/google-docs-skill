@@ -127,13 +127,7 @@ class DriveManager
       }
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'upload',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'upload')
   end
 
   # Download a file from Google Drive
@@ -159,13 +153,7 @@ class DriveManager
       mime_type: file.mime_type
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'download',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'download')
   end
 
   # Export Google Docs native format to a file
@@ -194,13 +182,7 @@ class DriveManager
       export_mime_type: export_mime
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'export',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'export')
   end
 
   # List files in Drive or folder
@@ -237,13 +219,7 @@ class DriveManager
       count: files.length
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'list',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'list')
   end
 
   # Search files with query
@@ -280,13 +256,7 @@ class DriveManager
       count: files.length
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'search',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'search')
   end
 
   # Get file metadata
@@ -317,13 +287,7 @@ class DriveManager
       }
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'get_metadata',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'get_metadata')
   end
 
   # Create a folder
@@ -351,13 +315,7 @@ class DriveManager
       }
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'create_folder',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'create_folder')
   end
 
   # Move file to a different folder
@@ -385,13 +343,7 @@ class DriveManager
       }
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'move',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'move')
   end
 
   def self.validate_share!(file_id:, email: nil, domain: nil, role: 'reader', type: 'user')
@@ -443,13 +395,7 @@ class DriveManager
       web_content_link: file.web_content_link
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'share',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'share')
   end
 
   # Delete file (move to trash)
@@ -470,13 +416,7 @@ class DriveManager
       permanent: permanent
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'delete',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'delete')
   end
 
   # Copy file
@@ -504,13 +444,7 @@ class DriveManager
       }
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'copy',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'copy')
   end
 
   # Update file content
@@ -551,16 +485,16 @@ class DriveManager
       }
     })
   rescue Google::Apis::Error => e
-    output_json({
-      status: 'error',
-      error_code: 'API_ERROR',
-      operation: 'update',
-      message: "Google Drive API error: #{e.message}"
-    })
-    exit EXIT_API_ERROR
+    api_failed(e, 'update')
   end
 
   private
+
+  def api_failed(error, operation)
+    output_json(status: 'error', error_code: 'API_ERROR', operation: operation,
+                message: "Google Drive API error: #{error.message}")
+    exit EXIT_API_ERROR
+  end
 
   # Detect MIME type from file extension
   def detect_mime_type(file_path)
