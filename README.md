@@ -6,6 +6,7 @@ An agent skill for managing Google Docs and Google Drive with comprehensive docu
 
 ### Google Docs Operations
 - Read document content and structure
+- Suggest insertions, replacements, deletions, and appended text for review in Google Docs (see [SKILL.md](SKILL.md#suggest-changes-for-review))
 - Create new documents
 - Insert and append text
 - Find and replace text

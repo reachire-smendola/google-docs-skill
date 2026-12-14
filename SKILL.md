@@ -1,6 +1,6 @@
 ---
 name: google-docs
-description: Manage Google Docs and Google Drive with full document operations and file management. Includes Markdown support for creating formatted documents with headings, bold, italic, lists, tables, and checkboxes. Also supports Drive operations (upload, download, share, search).
+description: Manage Google Docs and Google Drive, including native Google Docs suggestions (tracked changes for review), direct edits, Markdown formatting, tables, and Drive upload/download/share/search.
 category: productivity
 version: 1.4.0
 key_capabilities: read-with-images, read-ranges, create-from-markdown, insert-from-markdown, tables, formatted text, highlights, text colors, Drive upload/download/share/search
@@ -67,6 +67,30 @@ scripts/drive_manager.rb search \
 ```
 
 ## Core Workflows
+
+### Suggest changes for review
+
+When asked to suggest or track edits **in a Google Doc**, use only `suggest-*` for writes.
+These create native suggestions that reviewers can accept or reject. Never fall back to direct edits.
+If asked only for feedback in chat, leave the document untouched.
+
+First run `scripts/docs_manager.rb read-ranges abc123`. It returns first-tab body paragraphs with
+pending suggestions inline. Use the returned `revision_id` when available to prevent stale edits.
+Indices count UTF-16 code units (an emoji can occupy two); `end_index` is exclusive.
+Exclude the paragraph's trailing newline when changing just its text.
+
+For example, if a paragraph starts at 10 with “fast”, choose the appropriate command below.
+Each example is independent; substitute the actual document and revision IDs.
+
+```bash
+echo '{"document_id":"abc123","revision_id":"REV","start_index":10,"end_index":14,"text":"quick"}' | scripts/docs_manager.rb suggest-replace
+echo '{"document_id":"abc123","revision_id":"REV","index":10,"text":"very "}' | scripts/docs_manager.rb suggest-insert
+echo '{"document_id":"abc123","revision_id":"REV","start_index":10,"end_index":14}' | scripts/docs_manager.rb suggest-delete
+echo '{"document_id":"abc123","revision_id":"REV","text":"\nNext steps"}' | scripts/docs_manager.rb suggest-append
+```
+
+Use plain text. Re-read ranges before the next proposal. If a save is unconfirmed, inspect the
+document before retrying: Google may have already applied part of the request.
 
 ### 1. Read Document
 
@@ -389,7 +413,7 @@ echo '{
 }' | scripts/docs_manager.rb insert-table
 ```
 
-**Note**: Tables can also be created via Markdown in `create-from-markdown`:
+**Note**: Both `create-from-markdown` and `insert-from-markdown` support tables and report `tables_inserted`:
 ```markdown
 | Column 1 | Column 2 | Column 3 |
 |----------|----------|----------|
@@ -526,6 +550,8 @@ scripts/drive_manager.rb search --query "name contains '.excalidraw' and modifie
 ```
 
 ### Share Files
+
+Specify a recipient. Only use `--type anyone` when public sharing is explicitly requested.
 
 ```bash
 # Share with specific user (reader)

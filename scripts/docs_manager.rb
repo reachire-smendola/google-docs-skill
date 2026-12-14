@@ -159,6 +159,73 @@ class DocsManager
     exit EXIT_AUTH_ERROR
   end
 
+  SUGGEST_COMMANDS = %w[suggest-insert suggest-append suggest-delete suggest-replace].freeze
+
+  def suggest(command, input)
+    raise ArgumentError, 'Expected a JSON object' unless input.is_a?(Hash)
+
+    document_id = input.fetch(:document_id)
+    raise ArgumentError, 'Invalid document_id' unless document_id.is_a?(String) && !document_id.strip.empty?
+
+    requests = suggestion_requests(command, input)
+    control = { writeMode: 'SUGGEST' }
+    control[:requiredRevisionId] = input[:revision_id] if input[:revision_id]
+
+    # The bundled client would discard writeMode (defaulting to a direct edit)
+    # and commentUpdateState. Keep both sides of this request as raw JSON.
+    response = @docs_service.batch_update_document(
+      document_id,
+      JSON.generate(requests: requests, writeControl: control),
+      options: { skip_serialization: true, skip_deserialization: true }
+    )
+    result = JSON.parse(response)
+    state = result['commentUpdateState']
+    unless state == 'ALL_SAVED'
+      output_json(status: 'error', operation: command, document_id: document_id,
+                  error_code: 'SUGGESTION_UNCONFIRMED', comment_update_state: state,
+                  message: 'Save not confirmed. Inspect the document before retrying; changes may have been committed.')
+      exit EXIT_OPERATION_FAILED
+    end
+
+    output_json(status: 'success', operation: command, document_id: document_id,
+                revision_id: result.dig('writeControl', 'requiredRevisionId'), comment_update_state: state)
+  rescue KeyError, ArgumentError => e
+    output_json(status: 'error', error_code: 'INVALID_ARGUMENTS', message: e.message)
+    exit EXIT_INVALID_ARGS
+  rescue Google::Apis::Error => e
+    output_json(status: 'error', operation: command, error_code: 'API_ERROR', message: e.message)
+    exit EXIT_API_ERROR
+  end
+
+  def suggestion_requests(command, input)
+    raise ArgumentError, 'Unknown suggestion command' unless SUGGEST_COMMANDS.include?(command)
+
+    requests = []
+    if %w[suggest-delete suggest-replace].include?(command)
+      index = input.fetch(:start_index)
+      finish = input.fetch(:end_index)
+      unless index.is_a?(Integer) && index.positive? && finish.is_a?(Integer) && finish > index
+        raise ArgumentError, 'Expected 1 <= start_index < end_index'
+      end
+      requests << { deleteContentRange: { range: { startIndex: index, endIndex: finish } } }
+      return requests if command == 'suggest-delete'
+    end
+
+    text = input.fetch(:text)
+    raise ArgumentError, 'Expected nonempty text' unless text.is_a?(String) && !text.empty?
+
+    if command == 'suggest-append'
+      requests << { insertText: { endOfSegmentLocation: {}, text: text } }
+    else
+      index = input.fetch(:index) if command == 'suggest-insert'
+      raise ArgumentError, 'Expected a positive index' unless index.is_a?(Integer) && index.positive?
+
+      requests << { insertText: { location: { index: index }, text: text } }
+    end
+    requests
+  end
+  private :suggestion_requests
+
   # Read document content
   def read_document(document_id:)
     document = @docs_service.get_document(document_id)
@@ -338,7 +405,7 @@ class DocsManager
 
   # Read ordinary body paragraph ranges for annotation.
   def read_ranges(document_id:)
-    document = @docs_service.get_document(document_id)
+    document = @docs_service.get_document(document_id, suggestions_view_mode: 'SUGGESTIONS_INLINE')
 
     paragraphs = document.body.content.filter_map do |element|
       next unless element.paragraph
@@ -361,6 +428,7 @@ class DocsManager
       status: 'success',
       operation: 'read-ranges',
       document_id: document.document_id,
+      revision_id: document.revision_id,
       title: document.title,
       paragraphs: paragraphs,
       tables_included: false
@@ -910,16 +978,9 @@ class DocsManager
     # Re-read document to get table structure
     document = @docs_service.get_document(document_id)
 
-    # Find the table we just inserted
-    table_element = nil
-    document.body.content.each do |element|
-      if element.table && element.start_index >= index
-        table_element = element
-        break
-      end
-    end
-
-    return unless table_element
+    # Docs adds a newline before the table. Never populate a later, unrelated table.
+    table_element = document.body.content.find { |element| element.table && element.start_index == index + 1 }
+    raise "Inserted table not found at index #{index + 1}" unless table_element
 
     # Populate cells in reverse order to preserve indices
     cell_requests = []
@@ -931,12 +992,10 @@ class DocsManager
         col_idx = row_data.length - 1 - rev_col_idx
         next if col_idx >= cols
 
-        table_row = table_element.table.table_rows[row_idx]
-        next unless table_row
+        next if cell_content.empty?
 
-        table_cell = table_row.table_cells[col_idx]
-        next unless table_cell
-
+        table_row = table_element.table.table_rows.fetch(row_idx)
+        table_cell = table_row.table_cells.fetch(col_idx)
         cell_start = table_cell.content.first.start_index
 
         cell_requests << {
@@ -963,49 +1022,7 @@ class DocsManager
     result = @docs_service.create_document(document)
     document_id = result.document_id
 
-    # Parse markdown and build formatted content
-    parsed = parse_markdown(markdown)
-
-    # Insert plain text first
-    plain_text = parsed[:text]
-    unless plain_text.empty?
-      insert_requests = [
-        {
-          insert_text: {
-            location: { index: 1 },
-            text: plain_text
-          }
-        }
-      ]
-      @docs_service.batch_update_document(
-        document_id,
-        Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: insert_requests)
-      )
-    end
-
-    # Apply formatting (must be done in reverse order to preserve indices)
-    format_requests = parsed[:formats].reverse.map do |fmt|
-      build_format_request(fmt)
-    end.compact
-
-    unless format_requests.empty?
-      @docs_service.batch_update_document(
-        document_id,
-        Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: format_requests)
-      )
-    end
-
-    # Insert tables (in reverse order to preserve indices)
-    tables = parsed[:tables] || []
-    tables.reverse.each do |table_info|
-      insert_table_internal(
-        document_id: document_id,
-        rows: table_info[:num_rows],
-        cols: table_info[:num_cols],
-        index: table_info[:insert_index],
-        data: table_info[:rows]
-      )
-    end
+    parsed = write_markdown(document_id, markdown, 1)
 
     output_json({
       status: 'success',
@@ -1013,7 +1030,7 @@ class DocsManager
       document_id: document_id,
       title: title,
       revision_id: result.revision_id,
-      tables_inserted: tables.length
+      tables_inserted: parsed[:tables].length
     })
   rescue Google::Apis::Error => e
     output_json({
@@ -1041,56 +1058,16 @@ class DocsManager
       index = document.body.content.last.end_index - 1
     end
 
-    # Parse markdown and build formatted content
-    parsed = parse_markdown(markdown)
-
-    # Insert plain text first
-    plain_text = parsed[:text]
-    unless plain_text.empty?
-      insert_requests = [
-        {
-          insert_text: {
-            location: { index: index },
-            text: plain_text
-          }
-        }
-      ]
-      @docs_service.batch_update_document(
-        document_id,
-        Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: insert_requests)
-      )
-    end
-
-    # Adjust format indices to account for insertion point
-    # (parse_markdown assumes starting at index 1, we need to offset by actual index - 1)
-    offset = index - 1
-    adjusted_formats = parsed[:formats].map do |fmt|
-      {
-        type: fmt[:type],
-        start: fmt[:start] + offset,
-        end: fmt[:end] + offset
-      }
-    end
-
-    # Apply formatting (must be done in reverse order to preserve indices)
-    format_requests = adjusted_formats.reverse.map do |fmt|
-      build_format_request(fmt)
-    end.compact
-
-    unless format_requests.empty?
-      @docs_service.batch_update_document(
-        document_id,
-        Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: format_requests)
-      )
-    end
+    parsed = write_markdown(document_id, markdown, index)
 
     output_json({
       status: 'success',
       operation: 'insert_from_markdown',
       document_id: document_id,
       inserted_at: index,
-      text_length: plain_text.length,
-      formats_applied: parsed[:formats].length
+      text_length: parsed[:text].length,
+      formats_applied: parsed[:formats].length,
+      tables_inserted: parsed[:tables].length
     })
   rescue Google::Apis::Error => e
     output_json({
@@ -1112,12 +1089,40 @@ class DocsManager
 
   private
 
+  def write_markdown(document_id, markdown, index)
+    parsed = parse_markdown(markdown, index)
+    requests = []
+    unless parsed[:text].empty?
+      requests << { insert_text: { location: { index: index }, text: parsed[:text] } }
+    end
+    requests.concat(parsed[:formats].reverse.filter_map { |fmt| build_format_request(fmt) })
+    unless requests.empty?
+      @docs_service.batch_update_document(
+        document_id,
+        Google::Apis::DocsV1::BatchUpdateDocumentRequest.new(requests: requests)
+      )
+    end
+
+    # Creating and filling tables shifts everything after them.
+    parsed[:tables].reverse_each do |table|
+      insert_table_internal(
+        document_id: document_id, rows: table[:num_rows], cols: table[:num_cols],
+        index: table[:insert_index], data: table[:rows]
+      )
+    end
+    parsed
+  end
+
+  # Docs positions (including table insertion points) count UTF-16 code units.
+  def docs_length(text)
+    text.encode('UTF-16LE').bytesize / 2
+  end
+
   # Parse markdown and return plain text with formatting info
-  def parse_markdown(markdown)
+  def parse_markdown(markdown, current_index = 1)
     text = ''
     formats = []
     tables = []
-    current_index = 1  # Google Docs starts at index 1
 
     lines = markdown.lines
     i = 0
@@ -1127,21 +1132,21 @@ class DocsManager
       if line.start_with?('# ')
         # H1 heading
         heading_text = line[2..] + "\n"
-        formats << { type: :heading1, start: current_index, end: current_index + heading_text.length - 1 }
+        formats << { type: :heading1, start: current_index, end: current_index + docs_length(heading_text) - 1 }
         text += heading_text
-        current_index += heading_text.length
+        current_index += docs_length(heading_text)
       elsif line.start_with?('## ')
         # H2 heading
         heading_text = line[3..] + "\n"
-        formats << { type: :heading2, start: current_index, end: current_index + heading_text.length - 1 }
+        formats << { type: :heading2, start: current_index, end: current_index + docs_length(heading_text) - 1 }
         text += heading_text
-        current_index += heading_text.length
+        current_index += docs_length(heading_text)
       elsif line.start_with?('### ')
         # H3 heading
         heading_text = line[4..] + "\n"
-        formats << { type: :heading3, start: current_index, end: current_index + heading_text.length - 1 }
+        formats << { type: :heading3, start: current_index, end: current_index + docs_length(heading_text) - 1 }
         text += heading_text
-        current_index += heading_text.length
+        current_index += docs_length(heading_text)
       elsif line.start_with?('- [ ] ') || line.start_with?('* [ ] ')
         # Unchecked checkbox item
         item_content = line[6..]
@@ -1149,7 +1154,7 @@ class DocsManager
         processed = process_inline_formatting(item_content, current_index + bullet_prefix.length, formats)
         item_text = bullet_prefix + processed[:text] + "\n"
         text += item_text
-        current_index += item_text.length
+        current_index += docs_length(item_text)
       elsif line.start_with?('- [x] ') || line.start_with?('* [x] ') || line.start_with?('- [X] ') || line.start_with?('* [X] ')
         # Checked checkbox item
         item_content = line[6..]
@@ -1157,7 +1162,7 @@ class DocsManager
         processed = process_inline_formatting(item_content, current_index + bullet_prefix.length, formats)
         item_text = bullet_prefix + processed[:text] + "\n"
         text += item_text
-        current_index += item_text.length
+        current_index += docs_length(item_text)
       elsif line.start_with?('- ') || line.start_with?('* ')
         # Bullet list item - also process inline formatting
         item_content = line[2..]
@@ -1165,7 +1170,7 @@ class DocsManager
         processed = process_inline_formatting(item_content, current_index + bullet_prefix.length, formats)
         item_text = bullet_prefix + processed[:text] + "\n"
         text += item_text
-        current_index += item_text.length
+        current_index += docs_length(item_text)
       elsif line.match?(/^(\d+)\. (.*)$/)
         # Numbered list item - process inline formatting
         match = line.match(/^(\d+)\. (.*)$/)
@@ -1174,7 +1179,7 @@ class DocsManager
         processed = process_inline_formatting(item_content, current_index + num_prefix.length, formats)
         item_text = num_prefix + processed[:text] + "\n"
         text += item_text
-        current_index += item_text.length
+        current_index += docs_length(item_text)
       elsif line == '---'
         # Horizontal rule - use em dash line
         rule_text = "———————————————————————————\n"
@@ -1188,7 +1193,7 @@ class DocsManager
           break unless current_line.start_with?('|') && current_line.end_with?('|')
 
           # Parse cells from the line
-          cells = current_line[1..-2].split('|').map(&:strip)
+          cells = current_line[1..-2].split('|', -1).map(&:strip)
 
           # Skip separator lines (|---|---|)
           unless cells.all? { |c| c.match?(/^[-:]+$/) }
@@ -1204,7 +1209,7 @@ class DocsManager
             rows: table_rows,
             insert_index: current_index,
             num_rows: table_rows.length,
-            num_cols: table_rows.first&.length || 0
+            num_cols: table_rows.map(&:length).max
           }
           # Add a placeholder newline for the table
           text += "\n"
@@ -1219,7 +1224,7 @@ class DocsManager
         processed = process_inline_formatting(line, current_index, formats)
         para_text = processed[:text] + "\n"
         text += para_text
-        current_index += para_text.length
+        current_index += docs_length(para_text)
       end
 
       i += 1
@@ -1240,9 +1245,9 @@ class DocsManager
         end_pos = line.index('**', pos + 2)
         if end_pos
           bold_text = line[pos + 2...end_pos]
-          start_idx = base_index + result_text.length
+          start_idx = base_index + docs_length(result_text)
           result_text += bold_text
-          formats << { type: :bold, start: start_idx, end: start_idx + bold_text.length }
+          formats << { type: :bold, start: start_idx, end: start_idx + docs_length(bold_text) }
           pos = end_pos + 2
         else
           result_text += line[pos]
@@ -1253,9 +1258,9 @@ class DocsManager
         end_pos = line.index('*', pos + 1)
         if end_pos && line[end_pos, 2] != '**'
           italic_text = line[pos + 1...end_pos]
-          start_idx = base_index + result_text.length
+          start_idx = base_index + docs_length(result_text)
           result_text += italic_text
-          formats << { type: :italic, start: start_idx, end: start_idx + italic_text.length }
+          formats << { type: :italic, start: start_idx, end: start_idx + docs_length(italic_text) }
           pos = end_pos + 1
         else
           result_text += line[pos]
@@ -1266,9 +1271,9 @@ class DocsManager
         end_pos = line.index('`', pos + 1)
         if end_pos
           code_text = line[pos + 1...end_pos]
-          start_idx = base_index + result_text.length
+          start_idx = base_index + docs_length(result_text)
           result_text += code_text
-          formats << { type: :code, start: start_idx, end: start_idx + code_text.length }
+          formats << { type: :code, start: start_idx, end: start_idx + docs_length(code_text) }
           pos = end_pos + 1
         else
           result_text += line[pos]
@@ -1430,6 +1435,10 @@ def usage
       auth <code>              Complete OAuth authorization with code
       read <document_id>       Read document content
       read-ranges <document_id> Read paragraph text with start/end indices
+      suggest-insert           Suggest text at index (JSON via stdin)
+      suggest-append           Suggest text at the end (JSON via stdin)
+      suggest-delete           Suggest removing [start_index, end_index) (JSON via stdin)
+      suggest-replace          Suggest replacing [start_index, end_index) with text (JSON via stdin)
       structure <document_id>  Get document structure (headings)
       insert                   Insert text at specific index (JSON via stdin)
       append                   Append text to end of document (JSON via stdin)
@@ -1580,6 +1589,15 @@ if __FILE__ == $PROGRAM_NAME
   manager = DocsManager.new
 
   case command
+
+  when *DocsManager::SUGGEST_COMMANDS
+    begin
+      input = JSON.parse(STDIN.read, symbolize_names: true)
+    rescue JSON::ParserError => e
+      DocsManager.output_json_static(status: 'error', error_code: 'INVALID_JSON', message: e.message)
+      exit DocsManager::EXIT_INVALID_ARGS
+    end
+    manager.suggest(command, input)
 
   when 'read'
     if ARGV.length < 2
@@ -1838,7 +1856,9 @@ if __FILE__ == $PROGRAM_NAME
       status: 'error',
       error_code: 'INVALID_COMMAND',
       message: "Unknown command: #{command}",
-      valid_commands: ['auth', 'read', 'read-ranges', 'read-with-images', 'structure', 'insert', 'append', 'replace', 'format', 'page-break', 'create', 'create-from-markdown', 'insert-from-markdown', 'delete', 'insert-image', 'insert-table']
+      valid_commands: ['auth', 'read', 'read-ranges', 'read-with-images', 'structure', *DocsManager::SUGGEST_COMMANDS,
+                       'insert', 'append', 'replace', 'format', 'page-break', 'create', 'create-from-markdown',
+                       'insert-from-markdown', 'delete', 'insert-image', 'insert-table']
     })
     usage
     exit DocsManager::EXIT_INVALID_ARGS

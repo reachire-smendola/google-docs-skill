@@ -394,21 +394,36 @@ class DriveManager
     exit EXIT_API_ERROR
   end
 
-  # Share file with user or make public
-  def share(file_id:, email: nil, role: 'reader', type: nil)
-    # Determine permission type
-    perm_type = type || (email ? 'user' : 'anyone')
+  def self.validate_share!(file_id:, email: nil, domain: nil, role: 'reader', type: 'user')
+    raise ArgumentError, 'File ID required: --file-id <id>' if file_id.to_s.strip.empty?
+    raise ArgumentError, 'Invalid sharing role' unless %w[reader commenter writer].include?(role)
+
+    case type
+    when 'user', 'group'
+      raise ArgumentError, 'Supply --email without --domain' if email.to_s.strip.empty? || domain
+    when 'domain'
+      raise ArgumentError, 'Supply --domain without --email' if domain.to_s.strip.empty? || email
+    when 'anyone'
+      raise ArgumentError, 'Public sharing cannot include --email or --domain' if email || domain
+    else
+      raise ArgumentError, 'Invalid sharing type'
+    end
+  end
+
+  def share(file_id:, email: nil, domain: nil, role: 'reader', type: 'user')
+    self.class.validate_share!(file_id: file_id, email: email, domain: domain, role: role, type: type)
 
     permission = Google::Apis::DriveV3::Permission.new(
-      type: perm_type,
+      type: type,
       role: role
     )
-    permission.email_address = email if email && perm_type == 'user'
+    permission.email_address = email if email
+    permission.domain = domain if domain
 
     result = @drive_service.create_permission(
       file_id,
       permission,
-      fields: 'id, type, role, emailAddress'
+      fields: 'id, type, role, emailAddress, domain'
     )
 
     # Get updated file info with sharing link
@@ -421,7 +436,8 @@ class DriveManager
         id: result.id,
         type: result.type,
         role: result.role,
-        email: result.email_address
+        email: result.email_address,
+        domain: result.domain
       },
       web_view_link: file.web_view_link,
       web_content_link: file.web_content_link
@@ -624,7 +640,8 @@ def usage
       --query <query>     Search query (Drive query syntax)
       --email <email>     Email address (for sharing)
       --role <role>       Permission role: reader, writer, commenter
-      --type <type>       Permission type: user, anyone, domain
+      --type <type>       Permission type: user (default), group, anyone, domain
+      --domain <domain>   Required for --type domain
       --max-results <n>   Max results to return (default: 100)
       --permanent         Permanently delete (not trash)
       --mime-type <type>  Override MIME type for upload
@@ -681,6 +698,23 @@ def usage
   USAGE
 end
 
+def parse_share_args(args)
+  options = {}
+  args.each_slice(2) do |flag, value|
+    unless %w[--file-id --email --domain --role --type].include?(flag)
+      raise ArgumentError, "Unknown sharing option: #{flag}"
+    end
+    raise ArgumentError, "Missing value for #{flag}" if value.to_s.strip.empty? || value.start_with?('--')
+
+    key = flag.delete_prefix('--').tr('-', '_').to_sym
+    raise ArgumentError, "Duplicate option: #{flag}" if options.key?(key)
+
+    options[key] = value
+  end
+  DriveManager.validate_share!(**options)
+  options
+end
+
 # Parse command line arguments
 def parse_args(args)
   options = {}
@@ -704,15 +738,6 @@ def parse_args(args)
       i += 2
     when '--query'
       options[:query] = args[i + 1]
-      i += 2
-    when '--email'
-      options[:email] = args[i + 1]
-      i += 2
-    when '--role'
-      options[:role] = args[i + 1]
-      i += 2
-    when '--type'
-      options[:type] = args[i + 1]
       i += 2
     when '--max-results'
       options[:max_results] = args[i + 1].to_i
@@ -747,8 +772,13 @@ if __FILE__ == $PROGRAM_NAME
     exit DriveManager::EXIT_SUCCESS
   end
 
+  begin
+    options = command == 'share' ? parse_share_args(ARGV[1..]) : parse_args(ARGV[1..])
+  rescue ArgumentError => e
+    puts JSON.pretty_generate(status: 'error', error_code: 'INVALID_ARGUMENTS', message: e.message)
+    exit DriveManager::EXIT_INVALID_ARGS
+  end
   manager = DriveManager.new
-  options = parse_args(ARGV[1..])
 
   case command
 
@@ -848,21 +878,7 @@ if __FILE__ == $PROGRAM_NAME
     )
 
   when 'share'
-    unless options[:file_id]
-      puts JSON.pretty_generate({
-        status: 'error',
-        error_code: 'MISSING_FILE_ID',
-        message: 'File ID required: --file-id <id>'
-      })
-      exit DriveManager::EXIT_INVALID_ARGS
-    end
-
-    manager.share(
-      file_id: options[:file_id],
-      email: options[:email],
-      role: options[:role] || 'reader',
-      type: options[:type]
-    )
+    manager.share(**options)
 
   when 'delete'
     unless options[:file_id]
